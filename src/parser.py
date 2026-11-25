@@ -152,6 +152,17 @@ def is_correction_text(text: str) -> bool:
     return bool(text) and _CORRECTION_WORD.search(_normalize(text)) is not None
 
 
+def says_to_change(text: str) -> bool:
+    """Names the change ("move", "new", "mistake"...); a bare "SL 3555" may start a new signal."""
+    normalized = _normalize(text or "")
+    return bool(_INSTRUCTION.search(normalized) or _CORRECTION_WORD.search(normalized))
+
+
+def looks_like_new_signal(text: str) -> bool:
+    """A (possibly partial) new signal such as "GOLD SELL 3542"."""
+    return any(_NEW_SIGNAL.search(line) for line in _normalize(text or "").split("\n"))
+
+
 def _command(line: str, verbs: set[str], words: set[str]) -> bool:
     """The whole line is one short command, e.g. "Close all trades now"."""
     tokens = _WORD.findall(line.lower())

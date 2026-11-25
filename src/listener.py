@@ -13,7 +13,7 @@ from telethon.utils import get_peer_id
 from .config import AppConfig, group_by_chat_id, group_by_username
 from .models import Action, GroupConfig, ParsedSignal, SignalMessage, SignalUpdate, UpdateText
 from .outbox import patch_signal_file, read_signal_file, write_outbox, write_update
-from .parser import is_correction_text, parse_signal, parse_update
+from .parser import is_correction_text, parse_signal, parse_update, says_to_change
 from .timeutil import display_dt, utcnow
 from .updates import LOOKBACK_MESSAGES, apply_levels, full_fix, latest_signal
 
@@ -204,6 +204,15 @@ class SignalListener:
                 return
         if parsed is None:
             fix = parse_update(text)
+            if fix is not None and not getattr(msg, "reply_to_msg_id", None) and fix.action is Action.LEVELS:
+                if not says_to_change(text):
+                    _LOG.info(
+                        "Bare levels from %s, not a reply and no change asked — not an update%s: %s",
+                        group.name,
+                        via,
+                        text[:120],
+                    )
+                    return
             if fix is not None:
                 target = await self._update_target(chat_id, msg)
                 if target is None:

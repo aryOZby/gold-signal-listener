@@ -138,6 +138,19 @@ def test_update_without_reply_uses_latest_signal(tmp_path: Path):
     assert _json(tmp_path, f"{PIPS}_501.json")["sl"] == 3557
 
 
+def test_vip_teaser_before_a_new_signal_is_not_an_update(tmp_path: Path):
+    # VIP, 24.11: "GOLD SELL 3542" and "SL 3555" posted just before the full signal.
+    service = _service(tmp_path, [])
+    _feed(
+        service,
+        _msg(400, SIGNAL.replace("3874-3877", "3554-3557").replace("TP 3871\nTP 3868\nTP 3864", "TP 3550").replace("SL 3987", "SL 3567")),
+        _msg(401, "GOLD SELL 3542", minutes=60),
+        _msg(402, "SL 3555", minutes=60),
+        _msg(403, "SL MOVE 3560", minutes=61),
+    )
+    assert sorted(p.name for p in tmp_path.glob("*.json")) == [f"{PIPS}_400.json"]
+
+
 def test_update_long_after_the_signal_is_ignored(tmp_path: Path):
     service = _service(tmp_path, [])
     _feed(service, _msg(500, TYPO), _msg(501, "SL MOVE 3563", minutes=8 * 60))

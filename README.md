@@ -34,7 +34,7 @@ A message about a signal already posted becomes an update file `<chat_id>_<messa
 | `close` | `Close now`, `Close all trades`, `Exit now` |
 | `cancel` — delete waiting orders | `Cancel the limit`, `Delete pending orders` |
 
-The signal is the message the update replies to (following a reply to a reply), otherwise the group's latest signal from the last 6 hours. When a value is ambiguous, implausible for gold, or would put the SL past the last TP, that part is left out and logged. Status lines (`TP1 HIT 30+ PIPS`, `I'M STILL HOLDING`) and any message with a BUY/SELL price are never updates. An edit sends on only the levels the edit changed, and the signal file in the outbox gets the new levels too, so a terminal that has not opened it yet opens it with them.
+The signal is the message the update replies to (following a reply to a reply), otherwise the group's latest signal from the last 6 hours — unless a partial new signal (`GOLD SELL 3542`) came after it. A bare `SL 3555` that is not a reply and names no change (move, new, mistake...) is not an update, since groups post it while building a new signal. When a value is ambiguous, implausible for gold, or would put the SL past the last TP, that part is left out and logged. Status lines (`TP1 HIT 30+ PIPS`, `I'M STILL HOLDING`) and any message with a BUY/SELL price are never updates. An edit sends on only the levels the edit changed, and the signal file in the outbox gets the new levels too, so a terminal that has not opened it yet opens it with them.
 
 ```
 Update [Technical Pips ™ | -1001569906975] 2026-11-24 22:33:00 levels for signal 500 (SELL) sl 3657.0 -> 3557.0 tps [...] -> [...] | 'Mistake SL 3557'

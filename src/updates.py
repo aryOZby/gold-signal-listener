@@ -4,7 +4,7 @@ from datetime import datetime
 from typing import Iterable, Optional
 
 from .models import Action, ParsedSignal, Side, UpdateText
-from .parser import parse_signal
+from .parser import looks_like_new_signal, parse_signal
 
 # A follow-up that is not a reply refers to the group's latest signal from at most this long ago.
 UPDATE_WINDOW_SEC = 6 * 3600
@@ -88,12 +88,19 @@ def full_fix(signal: ParsedSignal) -> UpdateText:
 def latest_signal(
     messages: Iterable, before_id: int, before: Optional[datetime]
 ) -> Optional[tuple[int, ParsedSignal]]:
-    """The newest message before `before_id` that is a signal, if recent enough."""
+    """The newest message before `before_id` that is a signal, if recent enough.
+
+    None when a partial new signal ("GOLD SELL 3542") came after it: the follow-up then
+    belongs to the signal being posted, not to the previous one.
+    """
     for msg in sorted(messages, key=lambda m: m.id, reverse=True):
         if msg.id >= before_id:
             continue
-        parsed = parse_signal(getattr(msg, "raw_text", "") or "")
+        text = getattr(msg, "raw_text", "") or ""
+        parsed = parse_signal(text)
         if parsed is None:
+            if looks_like_new_signal(text):
+                return None
             continue
         if before is not None and msg.date is not None:
             if (before - msg.date).total_seconds() > UPDATE_WINDOW_SEC:
