@@ -23,6 +23,23 @@ Besides Telegram's live updates, every group is also read directly every 15 seco
 
 The EA picks the file up and moves it out of the folder. Promotional or malformed messages are ignored and never reach the outbox.
 
+## Follow-up messages
+
+A message about a signal already posted becomes an update file `<chat_id>_<message_id>.json` with `"type": "update"`, the `target_msg_id` of that signal, and one action:
+
+| Action | Recognized from (examples) |
+|---|---|
+| `levels` — new SL and/or TPs | `Mistake SL 3557`, `SL MOVE 3563`, `Sorry SL 3557 not 3657`, `New TP3 3530`, a corrected re-post of the signal, an edit of the signal message |
+| `breakeven` — SL to entry | `Move SL to entry`, `SL to BE`, `TP1 hit, move SL to entry` |
+| `close` | `Close now`, `Close all trades`, `Exit now` |
+| `cancel` — delete waiting orders | `Cancel the limit`, `Delete pending orders` |
+
+The signal is the message the update replies to (following a reply to a reply), otherwise the group's latest signal from the last 6 hours. When a value is ambiguous, implausible for gold, or would put the SL past the last TP, that part is left out and logged. Status lines (`TP1 HIT 30+ PIPS`, `I'M STILL HOLDING`) and any message with a BUY/SELL price are never updates. An edit sends on only the levels the edit changed, and the signal file in the outbox gets the new levels too, so a terminal that has not opened it yet opens it with them.
+
+```
+Update [Technical Pips ™ | -1001569906975] 2026-11-24 22:33:00 levels for signal 500 (SELL) sl 3657.0 -> 3557.0 tps [...] -> [...] | 'Mistake SL 3557'
+```
+
 Log line for a recognized signal:
 
 ```

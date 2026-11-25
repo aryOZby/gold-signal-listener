@@ -5,7 +5,7 @@ import re
 import unicodedata
 from typing import Optional
 
-from .models import ParsedSignal, Side
+from .models import Action, ParsedSignal, Side, UpdateText
 
 _LOG = logging.getLogger(__name__)
 
@@ -103,3 +103,112 @@ def parse_signal(text: str) -> Optional[ParsedSignal]:
         raw_text=text.strip(),
         entry=first,
     )
+
+
+# ---------------------------------------------------------------- Follow-up messages
+# Instructions about a signal already posted: "Mistake SL 3557", "SL MOVE 3563",
+# "Move SL to entry", "Close now", "Cancel the limit". Status lines ("TP1 HIT 30+ PIPS",
+# "I'M STILL HOLDING") ask for nothing.
+
+_CORRECTION_WORD = re.compile(
+    r"\b(?:mistakes?|mistaken(?:ly)?|typo|correct(?:ed|ion)?|wrong|sorry|oops|edit(?:ed)?|fix(?:ed)?)\b"
+    r"|\b(?:not|instead\s+of)\s*@?\d",
+    re.IGNORECASE,
+)
+# Any BUY / SELL with a price is a (partial) new signal, never an update of the last one.
+_NEW_SIGNAL = re.compile(r"\b(?:BUY|SELL)\b(?:\s+(?:NOW|LIMIT|STOP|PLAN))*\s*[:@]?\s*@?\d{3,6}", re.IGNORECASE)
+_STATUS = re.compile(r"\b(?:hit|hits|hitted|touched|reached|booked|done|achieved|smashed)\b", re.IGNORECASE)
+# "TP1 HIT, move SL to entry" is still an instruction; its TP number is only a report.
+_INSTRUCTION = re.compile(
+    r"\b(?:move|moved|set|shift|change|changed|put|modify|modified|new|update|updated|adjust|adjusted)\b",
+    re.IGNORECASE,
+)
+_LABEL = re.compile(
+    r"\b(?:(?P<sl>S(?:L|top\s*Loss))|T(?:P|ake\s*Profit)\s*(?P<index>\d{1,2}(?!\d))?)(?![A-Za-z])",
+    re.IGNORECASE,
+)
+_PRICE = re.compile(r"(?<![\d.])\d{3,6}(?:\.\d+)?(?![\d.])")
+_OLD_VALUE = re.compile(r"\b(?:not|instead\s+of)\s*:?\s*@?\d{3,6}(?:\.\d+)?", re.IGNORECASE)
+_WORD = re.compile(r"[a-z]+")
+
+_CLOSE_VERBS = {"close", "exit"}
+_CLOSE_WORDS = {
+    "now", "all", "the", "trade", "trades", "position", "positions", "signal", "it", "here",
+    "full", "fully", "everything", "at", "market", "price", "early", "manually", "this",
+    "guys", "please", "in", "profit", "loss", "with", "small", "and", "order", "orders",
+    "sell", "buy", "gold", "xauusd", "them", "your", "my",
+}
+_CANCEL_VERBS = {"cancel", "cancelled", "canceled", "delete", "remove", "ignore"}
+_CANCEL_WORDS = {
+    "it", "the", "this", "that", "signal", "order", "orders", "limit", "limits", "pending",
+    "entry", "entries", "trade", "now", "please", "guys", "sell", "buy", "gold", "xauusd", "all",
+}
+_LEADING = {"please", "guys", "now", "pls", "plz"}
+_BE_TARGET = re.compile(r"\b(?:breakeven|break\s*even|be|entry|entry\s*point|cost|open\s*price)\b", re.IGNORECASE)
+_BE_SUBJECT = re.compile(r"\b(?:sl|stop\s*loss|stoploss|move|set|put|shift|secure|protect)\b", re.IGNORECASE)
+
+
+def is_correction_text(text: str) -> bool:
+    return bool(text) and _CORRECTION_WORD.search(_normalize(text)) is not None
+
+
+def _command(line: str, verbs: set[str], words: set[str]) -> bool:
+    """The whole line is one short command, e.g. "Close all trades now"."""
+    tokens = _WORD.findall(line.lower())
+    if not tokens or len(tokens) > 8 or any(ch.isdigit() for ch in line):
+        return False
+    while tokens and tokens[0] in _LEADING:
+        tokens.pop(0)
+    return bool(tokens) and tokens[0] in verbs and all(t in words for t in tokens[1:])
+
+
+def _levels(lines: list[str]) -> tuple[list[float], dict[int, list[float]]]:
+    """Every number after an SL / TP label up to the next label; "not 3657" is never one."""
+    sl: list[float] = []
+    tps: dict[int, list[float]] = {}
+    for line in lines:
+        line = _OLD_VALUE.sub(" ", line)
+        labels = list(_LABEL.finditer(line))
+        for n, label in enumerate(labels):
+            end = labels[n + 1].start() if n + 1 < len(labels) else len(line)
+            prices = [float(p) for p in _PRICE.findall(line[label.end() : end])]
+            if not prices:
+                continue
+            if label.group("sl"):
+                sl.extend(prices)
+            else:
+                tps.setdefault(int(label.group("index") or 0), []).extend(prices)
+    return sl, tps
+
+
+def parse_update(text: str) -> Optional[UpdateText]:
+    """What a follow-up message asks to do with the trades of its signal, if anything."""
+    if not text or not text.strip():
+        return None
+    lines = _normalize(text).split("\n")
+    if any(_NEW_SIGNAL.search(line) for line in lines):
+        return None
+    plain: list[str] = []
+    reports: list[str] = []
+    for line in lines:
+        if not _STATUS.search(line):
+            plain.append(line)
+        elif _INSTRUCTION.search(line) or _CORRECTION_WORD.search(line):
+            reports.append(line)
+    kept = plain + reports
+    if not kept:
+        return None
+    if any(_command(line, _CLOSE_VERBS, _CLOSE_WORDS) for line in kept):
+        return UpdateText(Action.CLOSE)
+    if any(_command(line, _CANCEL_VERBS, _CANCEL_WORDS) for line in kept):
+        return UpdateText(Action.CANCEL)
+    sl, _ = _levels(kept)
+    _, tps = _levels(plain)
+    if sl:
+        return UpdateText(Action.LEVELS, sl=tuple(sl), tps={k: tuple(v) for k, v in tps.items()})
+    for line in kept:
+        if _BE_TARGET.search(line) and _BE_SUBJECT.search(line):
+            return UpdateText(Action.BREAKEVEN)
+    if tps:
+        return UpdateText(Action.LEVELS, tps={k: tuple(v) for k, v in tps.items()})
+    return None

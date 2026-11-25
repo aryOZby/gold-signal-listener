@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import sys
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
@@ -17,8 +18,10 @@ def setup_logging(logs_dir: Path) -> None:
         encoding="utf-8",
     )
     file_handler.setFormatter(fmt)
-    stream = logging.StreamHandler()
-    stream.setFormatter(fmt)
     root.handlers.clear()
     root.addHandler(file_handler)
-    root.addHandler(stream)
+    # pythonw (the startup task) has no console.
+    if sys.stderr is not None:
+        stream = logging.StreamHandler()
+        stream.setFormatter(fmt)
+        root.addHandler(stream)

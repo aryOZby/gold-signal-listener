@@ -1,6 +1,8 @@
+from __future__ import annotations
+
 import asyncio
 import json
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo
@@ -13,10 +15,19 @@ from src.models import GroupConfig
 
 PIPS = -1001569906975
 SIGNAL = "#XAUUSD SELL 3874-3877\nTP 3871\nTP 3868\nTP 3864\nSL 3987"
+# Technical Pips, 24.11: the SL was a typo, corrected and later moved, all as replies.
+TYPO = "#XAUUSD SELL 3544-3547\nTP 3541\nTP 3538\nTP 3534\nTP 3529\nTP 3524\nTP 3514\nSL 3657"
+T0 = datetime(2026, 11, 24, 22, 32, tzinfo=timezone.utc)
 
 
-def _msg(msg_id: int, text: str):
-    return SimpleNamespace(id=msg_id, raw_text=text, date=datetime(2026, 11, 16, 1, 41, tzinfo=timezone.utc))
+def _msg(msg_id: int, text: str, reply_to: int | None = None, minutes: int = 0, edit_date=None):
+    return SimpleNamespace(
+        id=msg_id,
+        raw_text=text,
+        date=T0 + timedelta(minutes=minutes),
+        reply_to_msg_id=reply_to,
+        edit_date=edit_date,
+    )
 
 
 def test_seen_messages_skips_old_and_duplicates():
@@ -29,20 +40,51 @@ def test_seen_messages_skips_old_and_duplicates():
     assert seen.first_time(-1, 5)
 
 
+def test_baseline_is_kept_across_reconnects():
+    seen = SeenMessages()
+    seen.set_baseline(PIPS, 100)
+    seen.set_baseline(PIPS, 120)
+    assert seen.first_time(PIPS, 110)
+
+
 class FakeClient:
     def __init__(self, messages):
         self.messages = messages
 
-    async def get_messages(self, entity, limit):
-        return list(reversed(self.messages))[:limit]
+    async def get_messages(self, entity, limit=None, ids=None, max_id=None):
+        if ids is not None:
+            return next((m for m in self.messages if m.id == ids), None)
+        msgs = [m for m in reversed(self.messages) if max_id is None or m.id < max_id]
+        return msgs[:limit]
 
 
-def test_direct_read_writes_signal_missed_by_live_updates(tmp_path: Path, monkeypatch):
+def _service(tmp_path: Path, messages) -> SignalListener:
     service = SignalListener.__new__(SignalListener)
     service.cfg = SimpleNamespace(outbox_dir=tmp_path, tz=ZoneInfo("Asia/Jerusalem"))
     service.seen = SeenMessages()
-    service.client = FakeClient([_msg(10, "old"), _msg(11, "GOLD SELL 3874"), _msg(12, SIGNAL)])
+    service.stalled = False
+    service._edits = {}
+    service.client = FakeClient(messages)
     service._entities = {PIPS: (GroupConfig(name="technical_pips", chat_id=PIPS, title="Pips"), object())}
+    return service
+
+
+def _group(service):
+    return service._entities[PIPS][0]
+
+
+def _feed(service, *msgs):
+    for m in msgs:
+        service.client.messages.append(m)
+        asyncio.run(service._handle(_group(service), PIPS, m, "Pips", polled=False))
+
+
+def _json(tmp_path: Path, name: str) -> dict:
+    return json.loads((tmp_path / name).read_text(encoding="utf-8"))
+
+
+def test_direct_read_writes_signal_missed_by_live_updates(tmp_path: Path, monkeypatch):
+    service = _service(tmp_path, [_msg(10, "old"), _msg(11, "GOLD SELL 3874"), _msg(12, SIGNAL)])
     service.seen.set_baseline(PIPS, 10)
     rounds = {"n": 0}
 
@@ -57,6 +99,97 @@ def test_direct_read_writes_signal_missed_by_live_updates(tmp_path: Path, monkey
 
     files = sorted(p.name for p in tmp_path.glob("*.json"))
     assert files == [f"{PIPS}_12.json"]
-    data = json.loads((tmp_path / files[0]).read_text(encoding="utf-8"))
+    data = _json(tmp_path, files[0])
     assert data["side"] == "SELL" and data["sl"] == 3987
     assert not service.seen.first_time(PIPS, 12)
+
+
+def test_typo_sl_then_sl_move_follow_the_signal(tmp_path: Path):
+    service = _service(tmp_path, [])
+    _feed(
+        service,
+        _msg(500, TYPO),
+        _msg(501, "Mistake SL 3557", reply_to=500, minutes=1),
+        _msg(502, "TP1 HIT 30+ PIPS PROFIT DONE", reply_to=500, minutes=2),
+        _msg(503, "TP3 HIT 100+ PIPS PROFIT DONE", reply_to=500, minutes=3),
+        _msg(504, "SL MOVE 3563", reply_to=500, minutes=9),
+        _msg(505, "I'M STILL HOLDING", reply_to=500, minutes=9),
+        _msg(506, "BEST OF LUCK ✌️", reply_to=500, minutes=10),
+    )
+    files = sorted(p.name for p in tmp_path.glob("*.json"))
+    assert files == [f"{PIPS}_500.json", f"{PIPS}_501.json", f"{PIPS}_504.json"]
+
+    fix = _json(tmp_path, f"{PIPS}_501.json")
+    assert fix["type"] == "update" and fix["action"] == "levels"
+    assert fix["target_msg_id"] == 500
+    assert (fix["old_sl"], fix["sl"]) == (3657, 3557)
+    assert fix["tps"] == fix["old_tps"] == [3541, 3538, 3534, 3529, 3524, 3514]
+
+    move = _json(tmp_path, f"{PIPS}_504.json")
+    assert (move["old_sl"], move["sl"]) == (3557, 3563)
+
+    signal = _json(tmp_path, f"{PIPS}_500.json")
+    assert signal["sl"] == 3563 and signal["msg_sl"] == 3657
+
+
+def test_update_without_reply_uses_latest_signal(tmp_path: Path):
+    service = _service(tmp_path, [])
+    _feed(service, _msg(500, TYPO), _msg(501, "Sorry guys, SL 3557 not 3657", minutes=1))
+    assert _json(tmp_path, f"{PIPS}_501.json")["sl"] == 3557
+
+
+def test_update_long_after_the_signal_is_ignored(tmp_path: Path):
+    service = _service(tmp_path, [])
+    _feed(service, _msg(500, TYPO), _msg(501, "SL MOVE 3563", minutes=8 * 60))
+    assert not (tmp_path / f"{PIPS}_501.json").exists()
+
+
+def test_close_breakeven_and_cancel(tmp_path: Path):
+    service = _service(tmp_path, [])
+    _feed(
+        service,
+        _msg(500, TYPO),
+        _msg(501, "TP1 hit, move SL to entry", reply_to=500, minutes=1),
+        _msg(502, "Close all trades now", reply_to=500, minutes=2),
+        _msg(503, "Cancel the limit orders", reply_to=500, minutes=3),
+    )
+    assert _json(tmp_path, f"{PIPS}_501.json")["action"] == "breakeven"
+    assert _json(tmp_path, f"{PIPS}_502.json")["action"] == "close"
+    assert _json(tmp_path, f"{PIPS}_503.json")["action"] == "cancel"
+
+
+def test_tp_correction_by_row(tmp_path: Path):
+    service = _service(tmp_path, [])
+    _feed(service, _msg(500, TYPO), _msg(501, "Mistake TP6 3504", reply_to=500, minutes=1))
+    fix = _json(tmp_path, f"{PIPS}_501.json")
+    assert fix["tps"] == [3541, 3538, 3534, 3529, 3524, 3504]
+    assert fix["sl"] == 3657
+
+
+def test_reposted_corrected_signal_is_not_a_new_trade(tmp_path: Path):
+    service = _service(tmp_path, [])
+    _feed(service, _msg(500, TYPO), _msg(501, "Correction\n" + TYPO.replace("SL 3657", "SL 3557"), minutes=1))
+    fix = _json(tmp_path, f"{PIPS}_501.json")
+    assert fix["type"] == "update" and fix["target_msg_id"] == 500 and fix["sl"] == 3557
+
+
+def test_sl_beyond_the_tps_is_refused(tmp_path: Path):
+    service = _service(tmp_path, [])
+    _feed(service, _msg(500, TYPO), _msg(501, "SL MOVE 3510", reply_to=500, minutes=1))
+    assert not (tmp_path / f"{PIPS}_501.json").exists()
+
+
+def test_edited_signal_sends_only_what_changed(tmp_path: Path):
+    service = _service(tmp_path, [])
+    _feed(service, _msg(500, TYPO), _msg(501, "SL MOVE 3563", reply_to=500, minutes=9))
+    # The group edits the signal only to mark TP1; the SL text there is still the old typo.
+    marked = _msg(500, TYPO + "\nTP1 ✅", edit_date=T0 + timedelta(minutes=10))
+    asyncio.run(service._handle_edit(_group(service), PIPS, marked))
+    assert len(list(tmp_path.glob("*-edit*.json"))) == 0
+    assert _json(tmp_path, f"{PIPS}_500.json")["sl"] == 3563
+
+    fixed = _msg(500, TYPO.replace("TP 3514", "TP 3510"), edit_date=T0 + timedelta(minutes=11))
+    asyncio.run(service._handle_edit(_group(service), PIPS, fixed))
+    [edit] = list(tmp_path.glob("*-edit*.json"))
+    data = json.loads(edit.read_text(encoding="utf-8"))
+    assert data["sl"] == 3563 and data["tps"][-1] == 3510

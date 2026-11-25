@@ -4,16 +4,18 @@ import asyncio
 import logging
 from datetime import timezone
 from pathlib import Path
+from typing import Optional
 
 from telethon import TelegramClient, events
 from telethon.tl.custom.message import Message
 from telethon.utils import get_peer_id
 
 from .config import AppConfig, group_by_chat_id, group_by_username
-from .models import GroupConfig, SignalMessage
-from .outbox import write_outbox
-from .parser import parse_signal
+from .models import Action, GroupConfig, ParsedSignal, SignalMessage, SignalUpdate, UpdateText
+from .outbox import patch_signal_file, read_signal_file, write_outbox, write_update
+from .parser import is_correction_text, parse_signal, parse_update
 from .timeutil import display_dt, utcnow
+from .updates import LOOKBACK_MESSAGES, apply_levels, full_fix, latest_signal
 
 _LOG = logging.getLogger(__name__)
 
@@ -21,7 +23,13 @@ _LOG = logging.getLogger(__name__)
 # read directly on this interval and anything the live updates missed is handled then.
 POLL_INTERVAL_SEC = 15
 POLL_LIMIT = 5
+POLL_TIMEOUT_SEC = 30
 HEARTBEAT_EVERY_SEC = 1800
+# A connection can stay open while every reply is lost. After this many direct reads in a row
+# time out, the connection is dropped so the caller can open a fresh one.
+STALL_TIMEOUTS = 2
+REPLY_CHAIN_DEPTH = 3
+EDITS_KEEP = 2000
 
 
 class SeenMessages:
@@ -33,8 +41,11 @@ class SeenMessages:
         self._seen: dict[int, set[int]] = {}
 
     def set_baseline(self, chat_id: int, last_id: int) -> None:
-        """Messages up to last_id existed before the listener started and are not handled."""
-        self._baseline[chat_id] = last_id
+        """Messages up to last_id existed before the listener started and are not handled.
+
+        Kept from the first connection, so messages sent while reconnecting are still read.
+        """
+        self._baseline.setdefault(chat_id, last_id)
 
     def first_time(self, chat_id: int, msg_id: int) -> bool:
         if msg_id <= self._baseline.get(chat_id, 0):
@@ -47,14 +58,19 @@ class SeenMessages:
             seen.discard(min(seen))
         return True
 
+    def forget(self, chat_id: int, msg_id: int) -> None:
+        self._seen.get(chat_id, set()).discard(msg_id)
+
 
 class SignalListener:
-    def __init__(self, cfg: AppConfig):
+    def __init__(self, cfg: AppConfig, seen: SeenMessages | None = None):
         self.cfg = cfg
         cfg.data_dir.mkdir(parents=True, exist_ok=True)
         session = Path(cfg.data_dir) / cfg.session_name
         self.client = TelegramClient(str(session), cfg.telegram_api_id, cfg.telegram_api_hash)
-        self.seen = SeenMessages()
+        self.seen = seen or SeenMessages()
+        self.stalled = False
+        self._edits: dict[tuple[int, int], object] = {}
         self._entities: dict[int, tuple[GroupConfig, object]] = {}
         self._poll_task: asyncio.Task | None = None
 
@@ -66,6 +82,7 @@ class SignalListener:
         targets = [g.chat_id for g in self.cfg.groups if g.chat_id]
         if targets:
             self.client.add_event_handler(self._on_message, events.NewMessage(chats=targets))
+            self.client.add_event_handler(self._on_edit, events.MessageEdited(chats=targets))
             _LOG.info("Listening only to %s", describe_groups(self.cfg.groups))
         else:
             self.client.add_event_handler(self._on_message, events.NewMessage())
@@ -121,36 +138,85 @@ class SignalListener:
         if not self.seen.first_time(int(chat_id), int(msg.id)):
             return
         title = await self._chat_title(event, group)
-        self._handle(group, int(chat_id), msg, title, polled=False)
+        await self._handle(group, int(chat_id), msg, title, polled=False)
+
+    async def _on_edit(self, event: events.MessageEdited.Event) -> None:
+        chat_id = event.chat_id
+        if chat_id is None:
+            return
+        group = group_by_chat_id(self.cfg, int(chat_id))
+        if group is None:
+            return
+        try:
+            await self._handle_edit(group, int(chat_id), event.message)
+        except Exception:
+            _LOG.exception("Failed to handle edit of message %s from %s", event.message.id, group.name)
 
     async def _poll_loop(self) -> None:
         loop = asyncio.get_running_loop()
         last_beat = loop.time()
+        timeouts = 0
         while True:
             await asyncio.sleep(POLL_INTERVAL_SEC)
             failed = 0
             for chat_id, (group, entity) in list(self._entities.items()):
                 try:
-                    msgs = await asyncio.wait_for(self.client.get_messages(entity, limit=POLL_LIMIT), timeout=30)
+                    msgs = await asyncio.wait_for(
+                        self.client.get_messages(entity, limit=POLL_LIMIT), timeout=POLL_TIMEOUT_SEC
+                    )
+                except asyncio.TimeoutError:
+                    failed += 1
+                    timeouts += 1
+                    _LOG.warning("Direct read of %s got no answer in %ss", group.name, POLL_TIMEOUT_SEC)
+                    if timeouts >= STALL_TIMEOUTS:
+                        _LOG.warning("Telegram connection is stuck — reconnecting")
+                        self.stalled = True
+                        await self.client.disconnect()
+                        return
+                    continue
                 except Exception as exc:
                     failed += 1
                     _LOG.warning("Direct read of %s failed: %s", group.name, exc)
                     continue
+                timeouts = 0
                 for msg in sorted(msgs, key=lambda m: m.id):
-                    if self.seen.first_time(chat_id, int(msg.id)):
-                        try:
-                            self._handle(group, chat_id, msg, group.title or group.name, polled=True)
-                        except Exception:
-                            _LOG.exception("Failed to handle message %s from %s", msg.id, group.name)
+                    try:
+                        if self.seen.first_time(chat_id, int(msg.id)):
+                            await self._handle(group, chat_id, msg, group.title or group.name, polled=True)
+                        elif getattr(msg, "edit_date", None) is not None:
+                            await self._handle_edit(group, chat_id, msg)
+                    except Exception:
+                        _LOG.exception("Failed to handle message %s from %s", msg.id, group.name)
             if loop.time() - last_beat >= HEARTBEAT_EVERY_SEC:
                 last_beat = loop.time()
                 _LOG.info("Alive: reading %d groups, %d failed this round", len(self._entities), failed)
 
-    def _handle(self, group: GroupConfig, chat_id: int, msg: Message, title: str, polled: bool) -> None:
+    async def _handle(self, group: GroupConfig, chat_id: int, msg: Message, title: str, polled: bool) -> None:
         text = msg.raw_text or ""
         via = " (missed by live updates, caught by direct read)" if polled else ""
+        self._remember_edit(chat_id, msg)
         parsed = parse_signal(text)
+        if parsed is not None and is_correction_text(text):
+            # A corrected re-post of the signal it replies to (or the last one), not a new trade.
+            target = await self._update_target(chat_id, msg)
+            if target is not None and target[1].side is parsed.side:
+                self._send_update(group, chat_id, msg, title, target, full_fix(parsed), via)
+                return
         if parsed is None:
+            fix = parse_update(text)
+            if fix is not None:
+                target = await self._update_target(chat_id, msg)
+                if target is None:
+                    _LOG.warning(
+                        "Update from %s (%s) has no recent signal to apply to%s: %s",
+                        group.name,
+                        chat_id,
+                        via,
+                        text[:120],
+                    )
+                else:
+                    self._send_update(group, chat_id, msg, title, target, fix, via)
+                return
             if text.strip():
                 _LOG.info(
                     "Not a signal from %s (%s / %s)%s. Preview: %s",
@@ -161,21 +227,144 @@ class SignalListener:
                     text[:120],
                 )
             return
-        received = msg.date
-        if received is None:
-            received = utcnow()
-        elif received.tzinfo is None:
-            received = received.replace(tzinfo=timezone.utc)
         signal = SignalMessage(
             group_name=group.name,
             group_id=chat_id,
             group_title=title,
             telegram_msg_id=int(msg.id),
-            received_at=received,
+            received_at=_msg_time(msg),
             parsed=parsed,
         )
         write_outbox(self.cfg.outbox_dir, signal)
         _LOG.info("Signal%s %s", via, format_signal(signal, self.cfg.tz))
+
+    async def _update_target(self, chat_id: int, msg: Message) -> Optional[tuple[int, ParsedSignal]]:
+        """The signal a follow-up is about: the one it replies to, else the group's latest."""
+        try:
+            return await self._find_target(chat_id, msg)
+        except Exception:
+            # Read again on the next direct read instead of losing the instruction.
+            self.seen.forget(chat_id, int(msg.id))
+            raise
+
+    async def _find_target(self, chat_id: int, msg: Message) -> Optional[tuple[int, ParsedSignal]]:
+        entity = self._entities.get(chat_id, (None, chat_id))[1]
+        reply_id = getattr(msg, "reply_to_msg_id", None)
+        if reply_id:
+            # A reply to "TP1 HIT" that itself replies to the signal still means that signal.
+            for _ in range(REPLY_CHAIN_DEPTH):
+                replied = await asyncio.wait_for(
+                    self.client.get_messages(entity, ids=reply_id), timeout=POLL_TIMEOUT_SEC
+                )
+                if replied is None:
+                    return None
+                parsed = parse_signal(replied.raw_text or "")
+                if parsed is not None:
+                    return int(replied.id), parsed
+                reply_id = getattr(replied, "reply_to_msg_id", None)
+                if not reply_id:
+                    return None
+            return None
+        earlier = await asyncio.wait_for(
+            self.client.get_messages(entity, limit=LOOKBACK_MESSAGES, max_id=int(msg.id)),
+            timeout=POLL_TIMEOUT_SEC,
+        )
+        return latest_signal(earlier, int(msg.id), _msg_time(msg))
+
+    def _send_update(
+        self,
+        group: GroupConfig,
+        chat_id: int,
+        msg: Message,
+        title: str,
+        target: tuple[int, ParsedSignal],
+        fix: UpdateText,
+        via: str,
+        file_id: str | None = None,
+    ) -> None:
+        target_id, signal = target
+        current = read_signal_file(self.cfg.outbox_dir, chat_id, target_id)
+        old_sl = current["sl"] if current else signal.sl
+        old_tps = tuple(current["tps"]) if current else signal.tps
+        sl, tps = old_sl, old_tps
+        if fix.action is Action.LEVELS:
+            sl, tps, notes = apply_levels(signal, old_sl, old_tps, fix)
+            for note in notes:
+                _LOG.warning("Update from %s for signal %s: not used — %s", group.name, target_id, note)
+            if sl == old_sl and tps == old_tps:
+                _LOG.info(
+                    "Update from %s for signal %s changes nothing (sl=%s tps=%s)%s: %s",
+                    group.name,
+                    target_id,
+                    old_sl,
+                    list(old_tps),
+                    via,
+                    (msg.raw_text or "")[:120],
+                )
+                return
+            patch_signal_file(self.cfg.outbox_dir, chat_id, target_id, sl=sl, tps=tps)
+        update = SignalUpdate(
+            group_name=group.name,
+            group_id=chat_id,
+            group_title=title,
+            telegram_msg_id=int(msg.id),
+            target_msg_id=target_id,
+            received_at=_msg_time(msg),
+            side=signal.side,
+            action=fix.action,
+            old_sl=old_sl,
+            sl=sl,
+            old_tps=old_tps,
+            tps=tps,
+            raw_text=(msg.raw_text or "").strip(),
+            file_id=file_id or f"{chat_id}_{msg.id}",
+        )
+        write_update(self.cfg.outbox_dir, update)
+        _LOG.info("Update%s %s", via, format_update(update, self.cfg.tz))
+
+    def _remember_edit(self, chat_id: int, msg: Message) -> None:
+        self._edits[(chat_id, int(msg.id))] = getattr(msg, "edit_date", None)
+        if len(self._edits) > EDITS_KEEP:
+            self._edits.pop(next(iter(self._edits)))
+
+    async def _handle_edit(self, group: GroupConfig, chat_id: int, msg: Message) -> None:
+        """A signal edited in Telegram: only the levels the edit changed are sent on."""
+        edited = getattr(msg, "edit_date", None)
+        key = (chat_id, int(msg.id))
+        if edited is None or (key in self._edits and self._edits[key] == edited):
+            return
+        self._remember_edit(chat_id, msg)
+        data = read_signal_file(self.cfg.outbox_dir, chat_id, int(msg.id))
+        if data is None:
+            return
+        parsed = parse_signal(msg.raw_text or "")
+        if parsed is None:
+            return
+        if parsed.side.value != data.get("side"):
+            _LOG.warning("Signal %s from %s was edited to the other side — not applied", msg.id, group.name)
+            return
+        msg_sl = float(data["msg_sl"])
+        msg_tps = [float(tp) for tp in data["msg_tps"]]
+        if len(parsed.tps) != len(msg_tps):
+            _LOG.warning(
+                "Signal %s from %s now has %d TPs instead of %d — only the common rows are updated",
+                msg.id,
+                group.name,
+                len(parsed.tps),
+                len(msg_tps),
+            )
+        fix = UpdateText(
+            Action.LEVELS,
+            sl=(parsed.sl,) if parsed.sl != msg_sl else (),
+            tps={
+                i + 1: (tp,) for i, tp in enumerate(parsed.tps) if i < len(msg_tps) and tp != msg_tps[i]
+            },
+        )
+        patch_signal_file(self.cfg.outbox_dir, chat_id, int(msg.id), msg_sl=parsed.sl, msg_tps=parsed.tps)
+        if not fix.sl and not fix.tps:
+            return
+        file_id = f"{chat_id}_{msg.id}-edit{int(edited.timestamp())}"
+        self._send_update(group, chat_id, msg, group.title or group.name, (int(msg.id), parsed), fix, "", file_id)
 
     async def _chat_title(self, event: events.NewMessage.Event, group: GroupConfig) -> str:
         chat = event.chat
@@ -211,6 +400,25 @@ def describe_groups(groups: list[GroupConfig]) -> str:
         title = g.title or "?"
         parts.append(f"{title} | {g.chat_id or 'unresolved'}")
     return "; ".join(parts)
+
+
+def _msg_time(msg: Message):
+    received = msg.date
+    if received is None:
+        return utcnow()
+    if received.tzinfo is None:
+        return received.replace(tzinfo=timezone.utc)
+    return received
+
+
+def format_update(update: SignalUpdate, tz) -> str:
+    text = (
+        f"[{update.group_title} | {update.group_id}] {display_dt(update.received_at, tz)} "
+        f"{update.action.value} for signal {update.target_msg_id} ({update.side.value})"
+    )
+    if update.action is Action.LEVELS:
+        text += f" sl {update.old_sl} -> {update.sl} tps {list(update.old_tps)} -> {list(update.tps)}"
+    return text + f" | {update.raw_text[:80]!r}"
 
 
 def format_signal(signal: SignalMessage, tz) -> str:
