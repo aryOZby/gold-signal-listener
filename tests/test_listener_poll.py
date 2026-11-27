@@ -52,6 +52,8 @@ class FakeClient:
         self.messages = messages
 
     async def get_messages(self, entity, limit=None, ids=None, max_id=None):
+        if isinstance(ids, list):
+            return [next((m for m in self.messages if m.id == i), None) for i in ids]
         if ids is not None:
             return next((m for m in self.messages if m.id == ids), None)
         msgs = [m for m in reversed(self.messages) if max_id is None or m.id < max_id]
@@ -184,6 +186,52 @@ def test_reposted_corrected_signal_is_not_a_new_trade(tmp_path: Path):
     _feed(service, _msg(500, TYPO), _msg(501, "Correction\n" + TYPO.replace("SL 3657", "SL 3557"), minutes=1))
     fix = _json(tmp_path, f"{PIPS}_501.json")
     assert fix["type"] == "update" and fix["target_msg_id"] == 500 and fix["sl"] == 3557
+
+
+def _delete(service, msg_id: int):
+    service.client.messages = [m for m in service.client.messages if m.id != msg_id]
+
+
+FIXED = TYPO.replace("SL 3657", "SL 3557")
+
+
+def test_signal_posted_again_after_delete_replaces_it(tmp_path: Path):
+    # Technical Pips, 27.11: SL 3693 posted, deleted, and the signal posted again with SL 3593.
+    service = _service(tmp_path, [])
+    _feed(service, _msg(500, TYPO))
+    _delete(service, 500)
+    _feed(service, _msg(501, FIXED, minutes=1))
+    assert _json(tmp_path, f"{PIPS}_501.json")["replaces"] == 500
+    assert "replaces" not in _json(tmp_path, f"{PIPS}_500.json")
+
+
+def test_signal_after_one_still_there_is_a_new_trade(tmp_path: Path):
+    service = _service(tmp_path, [])
+    _feed(service, _msg(500, TYPO), _msg(501, FIXED, minutes=1))
+    assert "replaces" not in _json(tmp_path, f"{PIPS}_501.json")
+
+
+def test_deleted_signal_on_the_other_side_or_long_ago_is_not_replaced(tmp_path: Path):
+    service = _service(tmp_path, [])
+    _feed(service, _msg(500, TYPO))
+    _delete(service, 500)
+    buy = "#XAUUSD BUY 3544-3547\nTP 3550\nSL 3530"
+    _feed(service, _msg(501, buy, minutes=1), _msg(502, FIXED, minutes=2 * 60))
+    assert "replaces" not in _json(tmp_path, f"{PIPS}_501.json")
+    assert "replaces" not in _json(tmp_path, f"{PIPS}_502.json")
+
+
+def test_re_post_chain_points_at_the_first_post(tmp_path: Path):
+    service = _service(tmp_path, [])
+    _feed(service, _msg(500, TYPO))
+    _delete(service, 500)
+    _feed(service, _msg(501, FIXED, minutes=1))
+    _delete(service, 501)
+    _feed(service, _msg(502, FIXED, minutes=2))
+    assert _json(tmp_path, f"{PIPS}_502.json")["replaces"] == 500
+    # 501 was deleted but 502 stands for the trades now, so a later signal is a new trade.
+    _feed(service, _msg(503, FIXED, minutes=3))
+    assert "replaces" not in _json(tmp_path, f"{PIPS}_503.json")
 
 
 def test_sl_beyond_the_tps_is_refused(tmp_path: Path):

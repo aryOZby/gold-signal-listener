@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from datetime import timezone
+from datetime import timedelta, timezone
 from pathlib import Path
 from typing import Optional
 
@@ -12,7 +12,7 @@ from telethon.utils import get_peer_id
 
 from .config import AppConfig, group_by_chat_id, group_by_username
 from .models import Action, GroupConfig, ParsedSignal, SignalMessage, SignalUpdate, UpdateText
-from .outbox import patch_signal_file, read_signal_file, write_outbox, write_update
+from .outbox import patch_signal_file, read_signal_file, recent_signals, write_outbox, write_update
 from .parser import is_correction_text, parse_signal, parse_update, says_to_change
 from .timeutil import display_dt, utcnow
 from .updates import LOOKBACK_MESSAGES, apply_levels, full_fix, latest_signal
@@ -30,6 +30,9 @@ HEARTBEAT_EVERY_SEC = 1800
 STALL_TIMEOUTS = 2
 REPLY_CHAIN_DEPTH = 3
 EDITS_KEEP = 2000
+# A signal posted again after the group deleted an earlier one on the same side within this
+# long is a corrected re-post of it, not a new trade.
+REPOST_WINDOW_SEC = 3600
 
 
 class SeenMessages:
@@ -236,6 +239,7 @@ class SignalListener:
                     text[:120],
                 )
             return
+        replaces = await self._deleted_original(group, chat_id, msg, parsed)
         signal = SignalMessage(
             group_name=group.name,
             group_id=chat_id,
@@ -243,9 +247,39 @@ class SignalListener:
             telegram_msg_id=int(msg.id),
             received_at=_msg_time(msg),
             parsed=parsed,
+            replaces=replaces,
         )
         write_outbox(self.cfg.outbox_dir, signal)
         _LOG.info("Signal%s %s", via, format_signal(signal, self.cfg.tz))
+
+    async def _deleted_original(
+        self, group: GroupConfig, chat_id: int, msg: Message, parsed: ParsedSignal
+    ) -> Optional[int]:
+        """The earlier signal this one re-posts: same side, recent, and deleted in Telegram."""
+        since = _msg_time(msg) - timedelta(seconds=REPOST_WINDOW_SEC)
+        earlier = recent_signals(self.cfg.outbox_dir, chat_id, parsed.side.value, int(msg.id), since)
+        if not earlier:
+            return None
+        entity = self._entities.get(chat_id, (None, chat_id))[1]
+        try:
+            found = await asyncio.wait_for(
+                self.client.get_messages(entity, ids=[msg_id for msg_id, _ in earlier]),
+                timeout=POLL_TIMEOUT_SEC,
+            )
+        except Exception as exc:
+            # The executor still recognises a re-post by its side and entry zone.
+            _LOG.warning("Could not check whether earlier signals of %s were deleted: %s", group.name, exc)
+            return None
+        for (msg_id, original), still_there in zip(earlier, found):
+            if still_there is None:
+                _LOG.info(
+                    "Signal %s from %s re-posts deleted signal %s — its trades take the new levels",
+                    msg.id,
+                    group.name,
+                    msg_id,
+                )
+                return original
+        return None
 
     async def _update_target(self, chat_id: int, msg: Message) -> Optional[tuple[int, ParsedSignal]]:
         """The signal a follow-up is about: the one it replies to, else the group's latest."""
@@ -437,4 +471,5 @@ def format_signal(signal: SignalMessage, tz) -> str:
         f"{display_dt(signal.received_at, tz)} "
         f"{parsed.side.value} {parsed.symbol} entry={parsed.entry} sl={parsed.sl} "
         f"tps={list(parsed.tps)}"
+        + (f" (re-post of deleted signal {signal.replaces})" if signal.replaces is not None else "")
     )

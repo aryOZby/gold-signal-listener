@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
+from typing import Optional
 
 
 class Side(str, Enum):
@@ -81,6 +82,8 @@ class SignalMessage:
     telegram_msg_id: int
     received_at: datetime
     parsed: ParsedSignal
+    # Message id of an earlier signal the group deleted and posted again as this one.
+    replaces: Optional[int] = None
 
     @property
     def id(self) -> str:

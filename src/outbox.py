@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
@@ -34,8 +35,46 @@ def write_outbox(outbox_dir: Path, msg: SignalMessage) -> Path:
         "msg_tps": list(parsed.tps),
         "raw_text": parsed.raw_text,
     }
+    if msg.replaces is not None:
+        payload["replaces"] = msg.replaces
     _write_json(path, payload)
     return path
+
+
+def recent_signals(
+    outbox_dir: Path, chat_id: int, side: str, before_id: int, since: datetime
+) -> list[tuple[int, int]]:
+    """(message id, original id) of this group's signals on `side` received after `since`, newest first.
+
+    The original is the first post a chain of re-posts goes back to. Signals another signal
+    already replaced are left out.
+    """
+    found: list[tuple[int, int]] = []
+    replaced: set[int] = set()
+    for path in outbox_dir.glob(f"{chat_id}_*.json"):
+        msg_id = path.stem[len(f"{chat_id}_"):]
+        if not msg_id.isdigit() or int(msg_id) >= before_id:
+            continue
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            received = datetime.fromisoformat(data["received_at"])
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+        if data.get("type") == "update":
+            continue
+        if data.get("replaces") is not None:
+            replaced.add(int(data["replaces"]))
+        if data.get("side") == side and received >= since:
+            found.append((int(msg_id), int(data.get("replaces") or msg_id)))
+    latest: list[tuple[int, int]] = []
+    roots: set[int] = set()
+    for msg_id, root in sorted(found, reverse=True):
+        # Only the newest post of a chain stands for its trades.
+        if msg_id in replaced or root in roots:
+            continue
+        roots.add(root)
+        latest.append((msg_id, root))
+    return latest
 
 
 def _write_json(path: Path, payload: dict) -> None:
