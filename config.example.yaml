@@ -36,8 +36,8 @@ telegram:
     - name: group_9
       title: "Group 9"
       chat_id: -1001176502669
-    - name: group_10
-      title: "Group 10"
+    - name: trading_master
+      title: "Trading Master"
       chat_id: -1001343378575
   admin_chat_id: 167570482
 
