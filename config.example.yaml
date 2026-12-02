@@ -28,11 +28,13 @@ telegram:
       username: XAUUSD_GoldSings173740
       chat_id: -1003186082440
     - name: alphabet_forex
-      title: "Alphabet Forex"
-      username: AlphabetForex
-    - name: alphabet_feedback
       title: "Alphabet Free"
+      username: AlphabetForex
+      chat_id: -1002192816520
+    - name: alphabet_feedback
+      title: "Alphabet Feedback & Statistical"
       username: AlphabetFeedbackStatistical
+      chat_id: -1002288229309
     - name: professional_traders_paid
       title: "Professional Traders Paid"
       chat_id: -1001176502669
