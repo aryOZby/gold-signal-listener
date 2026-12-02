@@ -273,3 +273,10 @@ def test_parse_colon_template():
     assert buy.entry == 4070.40
     assert buy.sl == 4067.4
     assert buy.tps == (4076.4,)
+
+
+def test_parse_colon_template_single_tp():
+    sell = parse_signal("XAUUSD Sell : 4070.40\nSL : 4073.4\nTP : 4064.4")
+    assert sell.side is Side.SELL and sell.entry == 4070.40 and sell.sl == 4073.4 and sell.tps == (4064.4,)
+    buy = parse_signal("XAUUSD Buy : 4070.40\nSL : 4067.4\nTP : 4076.4")
+    assert buy.side is Side.BUY and buy.entry == 4070.40 and buy.sl == 4067.4 and buy.tps == (4076.4,)
