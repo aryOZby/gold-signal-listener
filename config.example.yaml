@@ -33,8 +33,8 @@ telegram:
     - name: alphabet_feedback
       title: "Alphabet Free"
       username: AlphabetFeedbackStatistical
-    - name: group_9
-      title: "Group 9"
+    - name: professional_traders_paid
+      title: "Professional Traders Paid"
       chat_id: -1001176502669
     - name: trading_master
       title: "Trading Master"
