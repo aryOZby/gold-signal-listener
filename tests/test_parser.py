@@ -280,3 +280,18 @@ def test_parse_colon_template_single_tp():
     assert sell.side is Side.SELL and sell.entry == 4070.40 and sell.sl == 4073.4 and sell.tps == (4064.4,)
     buy = parse_signal("XAUUSD Buy : 4070.40\nSL : 4067.4\nTP : 4076.4")
     assert buy.side is Side.BUY and buy.entry == 4070.40 and buy.sl == 4067.4 and buy.tps == (4076.4,)
+
+
+def test_parse_or_template_with_superscript_tps():
+    sell = parse_signal(
+        "XAUUSD SELL 3630 OR 3633\n\nTP¹ 3627\nTP² 3624\nTP³ 3621\nTP⁴ 3618\nTP⁵ 3615\nTP⁶ 3605\n\n"
+        "SL_3642 Follow Risk Management"
+    )
+    assert sell.side is Side.SELL and (sell.zone_low, sell.zone_high) == (3630, 3633)
+    assert sell.tps == (3627, 3624, 3621, 3618, 3615, 3605) and sell.sl == 3642
+    buy = parse_signal(
+        "XAUUSD BUY 4013 OR 4010\n\nTP¹ 4016\nTP² 4020\nTP³ 4023\nTP⁴ 4026\nTP⁵ 4030\nTP⁶ 4038\n\n"
+        "SL_4000 Follow Risk Management"
+    )
+    assert buy.side is Side.BUY and (buy.zone_low, buy.zone_high) == (4010, 4013) and buy.entry == 4013
+    assert buy.tps[-2:] == (4030, 4038) and buy.sl == 4000

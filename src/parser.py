@@ -23,14 +23,14 @@ _DASHES = str.maketrans(
     }
 )
 
-# Strategy templates 1–6 (GOLD / XAUUSD, market or PLAN, "SELL 4070" or "Sell : 4070",
-# TP / TP1, SL with trailing words).
+# Strategy templates 1–8 (GOLD / XAUUSD, market or PLAN, "SELL 4070", "Sell : 4070" or
+# "SELL 3630 OR 3633", TP / TP1 / TP¹, "SL 3642" or "SL_3642" with trailing words).
 _HEADER = re.compile(
     r"^#?\s*(?P<symbol>[A-Za-z0-9._]+)\s+"
     r"(?P<side>BUY|SELL)"
     r"(?:\s+PLAN)?(?:\s*:\s*|\s+)"
     r"@?(?P<first>\d+(?:\.\d+)?)"
-    r"(?:\s*[-_/,]\s*@?(?P<second>\d+(?:\.\d+)?))?\s*$",
+    r"(?:(?:\s*[-_/,]\s*|\s+OR\s+)@?(?P<second>\d+(?:\.\d+)?))?\s*$",
     re.IGNORECASE,
 )
 _MORE = re.compile(r"^MORE\s+(BUY|SELL)\b", re.IGNORECASE)
@@ -39,7 +39,7 @@ _TP = re.compile(
     re.IGNORECASE,
 )
 _SL = re.compile(
-    r"^S(?:L|top(?:\s*Loss)?)\s*(?:\([^)]*\))?\s*[:@]?\s*@?(?P<price>\d+(?:\.\d+)?)\b",
+    r"^S(?:L|top(?:\s*Loss)?)\s*(?:\([^)]*\))?\s*[:@_]?\s*@?(?P<price>\d+(?:\.\d+)?)\b",
     re.IGNORECASE,
 )
 
