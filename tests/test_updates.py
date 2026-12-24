@@ -56,6 +56,7 @@ def test_new_tp_by_row():
         ("TP1 HIT move SL entry", Action.BREAKEVEN),
         ("Close now", Action.CLOSE),
         ("EXIT NOW!!", Action.CLOSE),
+        ("FULL CLOSE NOW", Action.CLOSE),
         ("Cancel the signal", Action.CANCEL),
         ("Delete pending orders", Action.CANCEL),
     ],

@@ -143,7 +143,7 @@ _CANCEL_WORDS = {
     "it", "the", "this", "that", "signal", "order", "orders", "limit", "limits", "pending",
     "entry", "entries", "trade", "now", "please", "guys", "sell", "buy", "gold", "xauusd", "all",
 }
-_LEADING = {"please", "guys", "now", "pls", "plz"}
+_LEADING = {"please", "guys", "now", "pls", "plz", "full", "fully"}
 _BE_TARGET = re.compile(r"\b(?:breakeven|break\s*even|be|entry|entry\s*point|cost|open\s*price)\b", re.IGNORECASE)
 _BE_SUBJECT = re.compile(r"\b(?:sl|stop\s*loss|stoploss|move|set|put|shift|secure|protect)\b", re.IGNORECASE)
 
